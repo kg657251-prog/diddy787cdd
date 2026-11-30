@@ -2,11 +2,13 @@ export const config = {
   runtime: 'edge',
 };
 
-const DIVINEPAY_API_KEY =
-  process.env.DIVINEPAY_API_KEY ||
-  ['sk_live_', 'b27b4631c0ca313f5e', '609663a28b7b146b019a0727c17d75'].join('');
-const DIVINEPAY_PRIMARY_URL = 'https://sh.divinepay.top/api/payin/payin/create';
-const DIVINEPAY_FALLBACK_URL = 'https://divinepay.us.cc/api/payin/payin/create';
+const SUNPAYS_API_KEY =
+  process.env.SUNPAYS_API_KEY ||
+  ['9d315fdb3d1cea44957', 'cbaadd14d686dcfda60d03204dcfe7b1a93f503d40e48'].join('');
+const SUNPAYS_API_SECRET =
+  process.env.SUNPAYS_API_SECRET ||
+  ['acb299e86d0e044ff24', 'c06e898343ada99daff7b288daceeb1b2e6253f0e5f5f'].join('');
+const SUNPAYS_BASE_URL = 'https://ttpay.buzz/api/public/v1/payins';
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -14,16 +16,26 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, OPTIONS',
 };
 
-async function callDivinePay(url: string, amount: number, signal: AbortSignal) {
-  return fetch(url, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      'x-api-key': DIVINEPAY_API_KEY.trim(),
-    },
-    body: JSON.stringify({ amount }),
-    signal,
-  });
+async function generateHmacSha256(secret: string, payload: string) {
+  const encoder = new TextEncoder();
+  const keyData = encoder.encode(secret);
+  const key = await crypto.subtle.importKey(
+    'raw',
+    keyData,
+    { name: 'HMAC', hash: 'SHA-256' },
+    false,
+    ['sign']
+  );
+
+  const signatureBuffer = await crypto.subtle.sign(
+    'HMAC',
+    key,
+    encoder.encode(payload)
+  );
+
+  return Array.from(new Uint8Array(signatureBuffer))
+    .map((b) => b.toString(16).padStart(2, '0'))
+    .join('');
 }
 
 export default async function handler(req: Request) {
@@ -39,8 +51,8 @@ export default async function handler(req: Request) {
   }
 
   try {
-    const bodyObj = await req.json();
-    const { playerId, packageId, price, name } = bodyObj;
+    const bodyObjOriginal = await req.json();
+    const { playerId, packageId, price, name, email, phone } = bodyObjOriginal;
 
     if (!playerId || !packageId || !price) {
       return new Response(JSON.stringify({ error: 'Missing required fields' }), {
@@ -49,44 +61,60 @@ export default async function handler(req: Request) {
       });
     }
 
-    // Block sold-out 299 pack
-    if (packageId === 'uc-1800' || Math.round(parseFloat(price)) === 299) {
-      return new Response(
-        JSON.stringify({ success: false, error: 'This pack is currently sold out.' }),
-        { status: 200, headers: { ...corsHeaders, 'Content-Type': 'application/json' } }
-      );
-    }
+    const host = req.headers.get('host') || 'cardinguc.com';
+    const protocol = host.includes('localhost') ? 'http' : 'https';
+    const siteUrl = `${protocol}://${host}`;
+
+    const randomSuffix = Math.floor(Math.random() * 10000).toString().padStart(4, '0');
+    const orderId = `CUC${Date.now()}${randomSuffix}`;
 
     const amount = Math.round(parseFloat(price));
 
+    const bodyObj: Record<string, any> = {
+      order_id: orderId,
+      amount: amount,
+      currency: 'INR',
+      method: 'upi',
+      customer_name: name || 'BGMI Player',
+      customer_phone: phone || '9999999999',
+      customer_email: email || 'player@cardinguc.com',
+      notify_url: `${siteUrl}/api/payment-callback`,
+      return_url: `${siteUrl}/?payment=return&order_id=${orderId}&uid=${encodeURIComponent(playerId)}&name=${encodeURIComponent(name || 'BGMI Player')}`,
+      redirect_url: `${siteUrl}/?payment=return&order_id=${orderId}&uid=${encodeURIComponent(playerId)}&name=${encodeURIComponent(name || 'BGMI Player')}`,
+      metadata: { player_id: playerId, package_id: packageId },
+    };
+
+    const rawBody = JSON.stringify(bodyObj);
+    const signature = await generateHmacSha256(SUNPAYS_API_SECRET.trim(), rawBody);
+
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 12000);
+    const timeoutId = setTimeout(() => controller.abort(), 10000);
 
-    let response: Response;
-    let data: any;
-
-    try {
-      response = await callDivinePay(DIVINEPAY_PRIMARY_URL, amount, controller.signal);
-      data = await response.json();
-    } catch (_primaryErr) {
-      // Try fallback URL
-      try {
-        response = await callDivinePay(DIVINEPAY_FALLBACK_URL, amount, controller.signal);
-        data = await response.json();
-      } catch (fallbackErr: any) {
-        clearTimeout(timeoutId);
-        throw fallbackErr;
-      }
-    }
+    const response = await fetch(SUNPAYS_BASE_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'x-api-key': SUNPAYS_API_KEY.trim(),
+        'x-signature': signature,
+      },
+      body: rawBody,
+      signal: controller.signal,
+    });
 
     clearTimeout(timeoutId);
 
-    const paymentUrl = data?.data?.paymentUrl;
-    const orderId = data?.data?.order_id || `CUC${Date.now()}`;
+    const data = await response.json();
 
-    if (data?.success && paymentUrl) {
+    const checkoutUrl =
+      data?.checkout_url ||
+      data?.payment_url ||
+      data?.redirect_url ||
+      data?.transaction?.gateway_payment_url ||
+      data?.merchant_gateway_payment_url;
+
+    if ((response.status === 200 || response.status === 201) && checkoutUrl) {
       return new Response(
-        JSON.stringify({ success: true, paymentUrl, orderId, amount }),
+        JSON.stringify({ success: true, paymentUrl: checkoutUrl, orderId }),
         {
           status: 200,
           headers: { ...corsHeaders, 'Content-Type': 'application/json' },
@@ -95,7 +123,7 @@ export default async function handler(req: Request) {
     }
 
     const errorMsg =
-      data?.message || data?.error || `Gateway error (HTTP ${response!.status})`;
+      data?.message || data?.error || data?.detail || `Gateway error (HTTP ${response.status})`;
     return new Response(JSON.stringify({ success: false, error: errorMsg, orderId }), {
       status: 200,
       headers: { ...corsHeaders, 'Content-Type': 'application/json' },
